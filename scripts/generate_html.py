@@ -14,6 +14,32 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEMPLATE = ROOT / "assets" / "html-template" / "template.html"
+STATION_DATA_PATH = ROOT / "references" / "station-data.json"
+
+
+def _load_station_data() -> dict[str, dict[str, str]]:
+    """Load city station knowledge base from external JSON."""
+    try:
+        return json.loads(STATION_DATA_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+_STATION_DATA: dict[str, dict[str, str]] = {}
+
+
+def _get_city_stations(city: str) -> dict[str, str]:
+    """Get station map for a city, loading on demand."""
+    global _STATION_DATA
+    if not _STATION_DATA:
+        _STATION_DATA = _load_station_data()
+    # Try full name, then first any match
+    if city in _STATION_DATA:
+        return _STATION_DATA[city]
+    for known_city, stations in _STATION_DATA.items():
+        if known_city in city or city in known_city:
+            return stations
+    return {}
 
 
 def esc(value: Any) -> str:
@@ -37,28 +63,25 @@ def has_coords(item: dict[str, Any]) -> bool:
     return item.get("lng") not in (None, "") and item.get("lat") not in (None, "")
 
 
-BEIJING_STATIONS = {
-    "故宫博物院": "1号线天安门东站/天安门西站",
-    "天安门广场": "1号线天安门东站/天安门西站",
-    "颐和园": "4号线北宫门站",
-    "天坛公园": "5号线天坛东门站",
-    "八达岭长城": "清河站乘市郊铁路/高铁至八达岭长城站",
-    "什刹海": "8号线什刹海站",
-    "国家博物馆": "1号线天安门东站",
-    "恭王府": "6号线北海北站",
-    "南锣鼓巷": "6号线/8号线南锣鼓巷站",
-    "景山公园": "8号线中国美术馆站或6号线南锣鼓巷站后步行/打车",
-}
-
-
-def nearest_station(item: dict[str, Any]) -> str:
+def nearest_station(item: dict[str, Any], city: str = "") -> str:
+    """Look up nearest station from station-data.json, falling back to item field."""
     if item.get("nearest_station"):
         return str(item["nearest_station"])
-    return BEIJING_STATIONS.get(str(item.get("name", "")), "")
+    name = str(item.get("name", ""))
+    stations = _get_city_stations(city)
+    if not name or not stations:
+        return ""
+    # Exact match first, then substring match
+    if name in stations:
+        return stations[name]
+    for keyword, station in stations.items():
+        if keyword in name or name in keyword:
+            return station
+    return ""
 
 
-def transport_detail(item: dict[str, Any], transport: str | None, is_far: bool = False) -> str:
-    station = nearest_station(item)
+def transport_detail(item: dict[str, Any], transport: str | None, is_far: bool = False, city: str = "") -> str:
+    station = nearest_station(item, city)
     if transport == "train":
         return f"建议从市区乘市郊铁路/高铁到 {station or '景区附近站点'}，再接驳景区交通；具体班次以实时平台为准。"
     if transport == "metro":
@@ -130,20 +153,21 @@ def route_point(
     transport: str | None = None,
     index: int = 0,
     is_far: bool = False,
+    city: str = "",
 ) -> dict[str, Any]:
     return {
         "name": item.get("name", ""),
         "position": [item.get("lng"), item.get("lat")],
         "day": day,
         "transport": transport,
-        "transport_detail": transport_detail(item, transport, is_far),
+        "transport_detail": transport_detail(item, transport, is_far, city),
         "transport_duration": transport_duration(transport, is_far),
         "time": "08:30-09:00" if point_type == "start" else "返程" if point_type == "end" else time_window(index, is_far),
         "stay_duration": stay_duration_text(item, point_type, is_far),
         "description": route_description(item, point_type),
         "ticket_price": "" if point_type in ("start", "end") else str(item.get("price") or ""),
         "tip": route_tip(item, point_type, is_far),
-        "nearest_station": nearest_station(item),
+        "nearest_station": nearest_station(item, city),
         "type": point_type,
     }
 
@@ -188,6 +212,7 @@ def default_route_summary(points: list[dict[str, Any]]) -> str:
 def build_default_routes(data: dict[str, Any]) -> list[dict[str, Any]]:
     trip = data.get("trip", {})
     destination = trip.get("destination", "目的地")
+    city = destination  # Use destination city for station lookup
     hotels = [item for item in data.get("hotels", []) if has_coords(item)]
     attractions = [item for item in data.get("attractions", []) if has_coords(item)]
     if not attractions:
@@ -210,13 +235,13 @@ def build_default_routes(data: dict[str, Any]) -> list[dict[str, Any]]:
     for day, stops in enumerate(chunks, start=1):
         points: list[dict[str, Any]] = []
         if hotel:
-            points.append(route_point(hotel, day, "start", None, 0))
+            points.append(route_point(hotel, day, "start", None, 0, city=city))
         for index, stop in enumerate(stops):
             is_far_stop = hotel is not None and coord_distance(hotel, stop) > 0.25
             transport = "train" if index == 0 and is_far_stop else "metro" if index == 0 else "walk"
-            points.append(route_point(stop, day, "attraction", transport, index, is_far_stop))
+            points.append(route_point(stop, day, "attraction", transport, index, is_far_stop, city=city))
         if hotel and stops:
-            points.append(route_point(hotel, day, "end", "taxi", len(stops) + 1))
+            points.append(route_point(hotel, day, "end", "taxi", len(stops) + 1, city=city))
         if not points:
             continue
         routes.append(
